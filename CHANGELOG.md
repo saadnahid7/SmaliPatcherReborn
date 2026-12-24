@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.2-dev
+- Fix: patching failed on **Android 10, 11 and 12** in v0.5.1-dev ("Patch failed. Nothing was changed on your system"). The patch engine used a Java call that only exists on Android 13 and newer. Tested by installing and booting the module on Android 10, 11 and 12 (emulators).
+- Fix: framework files that hold **several dex files in one container** (dex version 041, seen on Pixel phones with Android 17) are now read completely; before, only the first part was searched. Tested on a Pixel 8 with Android 17.
+
 ## v0.5.1-dev
 - Samsung One UI (Android 15) support. **Hide mock-location flag** and **Mock apps without developer setting** now match One UI's rearranged location code (the mock flag is set in `MockableLocationProvider`, and the app-op check is `SystemAppOpsHelper.noteOp` with no op-code argument). Before this, patching a Samsung device failed with "none of ... matched on this ROM".
 - The patch engine now reads the Android 15+ dex container format (dex version 041) that One UI ships; previously it reported "no classes.dex" and refused the jar.
