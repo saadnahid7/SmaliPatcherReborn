@@ -1,6 +1,5 @@
 package reborn;
 
-import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.DexFile;
@@ -56,7 +55,7 @@ public class Main {
             for (Enumeration<? extends ZipEntry> e = z.entries(); e.hasMoreElements(); ) {
                 String n = e.nextElement().getName();
                 if (!n.matches("classes\\d*\\.dex")) continue;
-                DexFile d = DexFileFactory.loadDexEntry(jar, n, true, op).getDexFile();
+                for (DexFile d : Engine.parts(Engine.readAll(z.getInputStream(z.getEntry(n))), op))
                 for (ClassDef c : d.getClasses()) {
                     if (re.matcher(c.getType()).find()) System.out.println(n + " " + c.getType());
                     for (Method m : c.getMethods()) {

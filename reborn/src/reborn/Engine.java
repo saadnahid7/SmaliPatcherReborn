@@ -1,6 +1,5 @@
 package reborn;
 
-import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.DexFile;
@@ -79,30 +78,33 @@ public final class Engine {
                 // recognise dex version 041 (the Android 15+ dex-container format Samsung One UI ships), so it would report
                 // the entry as missing; DexBackedDexFile reads 035 through 041 from the raw bytes.
                 byte[] dexBytes;
-                try (InputStream dis = zip.getInputStream(zip.getEntry(name))) { dexBytes = dis.readAllBytes(); }
-                DexFile dex = new DexBackedDexFile(opcodes, dexBytes);
-                boolean has = false;
-                for (ClassDef c : dex.getClasses()) {
-                    if (candidates.contains(c.getType())) { has = true; break; }
+                try (InputStream dis = zip.getInputStream(zip.getEntry(name))) { dexBytes = readAll(dis); } // InputStream.readAllBytes() needs Android 13
+                List<DexFile> parts = parts(dexBytes, opcodes);
+                Map<Integer, List<ClassDef>> changedParts = new LinkedHashMap<>();
+                for (int i = 0; i < parts.size(); i++) {
+                    boolean changed = false;
+                    List<ClassDef> outClasses = new ArrayList<>();
+                    for (ClassDef c : parts.get(i).getClasses()) {
+                        ClassDef patched = candidates.contains(c.getType()) ? patchClass(c, active, res) : null;
+                        outClasses.add(patched != null ? patched : c);
+                        changed |= patched != null;
+                    }
+                    if (changed) changedParts.put(i, outClasses);
                 }
-                if (!has) continue;
-
-                List<ClassDef> outClasses = new ArrayList<>();
-                boolean changed = false;
-                for (ClassDef c : dex.getClasses()) {
-                    if (!candidates.contains(c.getType())) { outClasses.add(c); continue; }
-                    ClassDef patched = patchClass(c, active, res);
-                    if (patched != null) { outClasses.add(patched); changed = true; } else outClasses.add(c);
+                if (changedParts.isEmpty()) continue;
+                // The dex files of one container share data, so one of them cannot be replaced alone: when any part changed,
+                // every part is written as its own classic dex. The extra ones take the next free classesN.dex names.
+                int next = 2;
+                for (int i = 0; i < parts.size(); i++) {
+                    String partName = name;
+                    if (i > 0) {
+                        while (dexNames.contains("classes" + next + ".dex") || newDex.containsKey("classes" + next + ".dex")) next++;
+                        partName = "classes" + next + ".dex";
+                    }
+                    Iterable<? extends ClassDef> classes = changedParts.containsKey(i) ? changedParts.get(i) : parts.get(i).getClasses();
+                    newDex.put(partName, writeDex(classes, api));
+                    if (changedParts.containsKey(i)) res.modifiedDex.add(partName);
                 }
-                if (!changed) continue;
-
-                DexPool pool = new DexPool(Opcodes.forApi(Math.min(api, 34)));
-                for (ClassDef c : outClasses) pool.internClass(c);
-                MemoryDataStore store = new MemoryDataStore();
-                pool.writeTo(store);
-                byte[] bytes = java.util.Arrays.copyOf(store.getBuffer(), store.getSize());
-                newDex.put(name, bytes);
-                res.modifiedDex.add(name);
             }
 
             for (Patch p : active) {
@@ -125,6 +127,31 @@ public final class Engine {
         // verify by re-reading every method of every class of the result
         verify(outJar, opcodes, res);
         return res;
+    }
+
+    /** Dex 041 files are containers: several dex files back to back, each with its own header. Older files hold exactly one. */
+    static List<DexFile> parts(byte[] b, Opcodes opcodes) {
+        List<DexFile> out = new ArrayList<>();
+        if (b.length < 8 || b[4] != '0' || b[5] != '4' || b[6] < '1') {
+            out.add(new DexBackedDexFile(opcodes, b));
+            return out;
+        }
+        java.nio.ByteBuffer le = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int off = 0; off < b.length; ) {
+            out.add(new DexBackedDexFile(opcodes, b, 0, true, off) {});
+            int size = le.getInt(off + 32); // header_item.file_size
+            if (size <= 0 || size > b.length - off) throw new IllegalStateException("bad dex container: part size " + size + " at " + off);
+            off += size;
+        }
+        return out;
+    }
+
+    private static byte[] writeDex(Iterable<? extends ClassDef> classes, int api) throws IOException {
+        DexPool pool = new DexPool(Opcodes.forApi(Math.min(api, 34)));
+        for (ClassDef c : classes) pool.internClass(c);
+        MemoryDataStore store = new MemoryDataStore();
+        pool.writeTo(store);
+        return java.util.Arrays.copyOf(store.getBuffer(), store.getSize());
     }
 
     private static ClassDef patchClass(ClassDef c, List<Patch> active, Result res) {
@@ -179,8 +206,16 @@ public final class Engine {
         try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out);
              Counting cnt = new Counting(new java.io.BufferedOutputStream(fos));
              ZipOutputStream zos = new ZipOutputStream(cnt)) {
-            for (Enumeration<? extends ZipEntry> e = in.entries(); e.hasMoreElements(); ) {
-                ZipEntry src = e.nextElement();
+            List<ZipEntry> entries = new ArrayList<>(java.util.Collections.list(in.entries()));
+            for (String name : replaced.keySet()) {
+                if (in.getEntry(name) != null) continue;
+                ZipEntry added = in.getEntry("classes.dex"); // same storage method and time as the original dex
+                ZipEntry named = new ZipEntry(name);
+                named.setMethod(added.getMethod());
+                if (added.getTime() != -1) named.setTime(added.getTime());
+                entries.add(named);
+            }
+            for (ZipEntry src : entries) {
                 byte[] data = replaced.get(src.getName());
                 if (data == null) data = readAll(in.getInputStream(src));
                 boolean stored = src.getMethod() == ZipEntry.STORED;
@@ -212,7 +247,7 @@ public final class Engine {
         }
     }
 
-    private static byte[] readAll(InputStream is) throws IOException {
+    static byte[] readAll(InputStream is) throws IOException {
         try (InputStream in = is) {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[65536];
@@ -229,9 +264,10 @@ public final class Engine {
             for (Enumeration<? extends ZipEntry> e = zip.entries(); e.hasMoreElements(); ) {
                 String n = e.nextElement().getName();
                 if (!DEX.matcher(n).matches()) continue;
-                DexFile dex = DexFileFactory.loadDexEntry(jar, n, true, opcodes).getDexFile();
                 int classes = 0, methods = 0;
-                for (ClassDef c : dex.getClasses()) {
+                List<ClassDef> all = new ArrayList<>();
+                for (DexFile dex : parts(readAll(zip.getInputStream(zip.getEntry(n))), opcodes)) all.addAll(dex.getClasses());
+                for (ClassDef c : all) {
                     classes++;
                     for (Method m : c.getMethods()) {
                         methods++;
